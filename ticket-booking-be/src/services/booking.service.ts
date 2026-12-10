@@ -1,12 +1,10 @@
-
 import { randomUUID } from "crypto";
 import { pool } from "../config/db";
 import { BookingRequest, BookingResponse } from "../lib/types/booking.types";
 import { processPayment } from "./payment.service";
-import { sendBookingConfirmation } from "./notification.service";
 
 export const createBooking = async (
-  request: BookingRequest
+  request: BookingRequest,
 ): Promise<BookingResponse> => {
   const { userId, idempotencyKey, items, paymentResult = "SUCCESS" } = request;
 
@@ -24,28 +22,30 @@ export const createBooking = async (
     }
   }
 
-  if (new Set(items.map(item => item.tier)).size !== items.length) {
+  if (new Set(items.map((item) => item.tier)).size !== items.length) {
     throw new Error("Duplicate ticket tiers are not allowed");
   }
 
   const client = await pool.connect();
+  let transactionStarted = false;
 
   try {
     await client.query("BEGIN");
+    transactionStarted = true;
 
     // Prevent simultaneous requests with the same idempotency key.
     await client.query(
       "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-      [idempotencyKey]
+      [idempotencyKey],
     );
 
     // Return the original booking if this request was already processed.
     const existing = await client.query(
       "SELECT * FROM bookings WHERE idempotency_key = $1",
-      [idempotencyKey]
+      [idempotencyKey],
     );
 
-    if (existing.rows.length) {
+    if (existing.rows.length > 0) {
       const booking = existing.rows[0];
 
       if (booking.user_id !== userId) {
@@ -57,17 +57,17 @@ export const createBooking = async (
          FROM booking_items bi
          JOIN ticket_inventory ti ON ti.id = bi.inventory_id
          WHERE bi.booking_id = $1`,
-        [booking.id]
+        [booking.id],
       );
 
       const matches =
         existingItems.rows.length === items.length &&
-        items.every(item =>
+        items.every((item) =>
           existingItems.rows.some(
-            existing =>
-              existing.tier === item.tier &&
-              existing.quantity === item.quantity
-          )
+            (existingItem) =>
+              existingItem.tier === item.tier &&
+              existingItem.quantity === item.quantity,
+          ),
         );
 
       if (!matches) {
@@ -75,18 +75,19 @@ export const createBooking = async (
       }
 
       await client.query("COMMIT");
+      transactionStarted = false;
 
       return {
         id: booking.id,
         userId: booking.user_id,
         totalAmount: Number(booking.total_amount),
         status: booking.status,
-        items: existingItems.rows.map(item => ({
+        items: existingItems.rows.map((item) => ({
           tier: item.tier,
           quantity: item.quantity,
-          unitPrice: Number(item.unit_price)
+          unitPrice: Number(item.unit_price),
         })),
-        createdAt: booking.created_at
+        createdAt: booking.created_at,
       };
     }
 
@@ -97,19 +98,18 @@ export const createBooking = async (
        WHERE tier = ANY($1::varchar[])
        ORDER BY tier
        FOR UPDATE`,
-      [items.map(item => item.tier)]
+      [items.map((item) => item.tier)],
     );
 
     if (inventory.rows.length !== items.length) {
       throw new Error("Invalid ticket tier");
     }
 
+    // Check availability and calculate total amount.
     let totalAmount = 0;
 
     for (const item of items) {
-      const ticket = inventory.rows.find(
-        row => row.tier === item.tier
-      );
+      const ticket = inventory.rows.find((row) => row.tier === item.tier);
 
       if (!ticket || ticket.available_quantity < item.quantity) {
         throw new Error(`Insufficient ${item.tier} tickets`);
@@ -120,76 +120,69 @@ export const createBooking = async (
 
     const bookingId = randomUUID();
 
-    // Deduct inventory and create booking items.
-    for (const item of items) {
-      const ticket = inventory.rows.find(
-        row => row.tier === item.tier
-      )!;
+    // First, create the booking record.
+    await client.query(
+      `INSERT INTO bookings
+       (id, user_id, idempotency_key, total_amount, status)
+       VALUES ($1, $2, $3, $4, 'CONFIRMED')`,
+      [bookingId, userId, idempotencyKey, totalAmount],
+    );
 
-      await client.query(
+    // Then deduct inventory and create booking items.
+    for (const item of items) {
+      const ticket = inventory.rows.find((row) => row.tier === item.tier)!;
+
+      const updateResult = await client.query(
         `UPDATE ticket_inventory
          SET available_quantity = available_quantity - $1,
              updated_at = NOW()
-         WHERE id = $2`,
-        [item.quantity, ticket.id]
+         WHERE id = $2
+           AND available_quantity >= $1`,
+        [item.quantity, ticket.id],
       );
+
+      if (updateResult.rowCount === 0) {
+        throw new Error(`Insufficient ${item.tier} tickets`);
+      }
 
       await client.query(
         `INSERT INTO booking_items
          (booking_id, inventory_id, quantity, unit_price)
          VALUES ($1, $2, $3, $4)`,
-        [bookingId, ticket.id, item.quantity, ticket.price]
+        [bookingId, ticket.id, item.quantity, ticket.price],
       );
     }
-
-    await client.query(
-      `INSERT INTO bookings
-       (id, user_id, idempotency_key, total_amount, status)
-       VALUES ($1, $2, $3, $4, 'CONFIRMED')`,
-      [bookingId, userId, idempotencyKey, totalAmount]
-    );
 
     // Simulated payment. Failure rolls back the transaction.
     await processPayment(totalAmount, paymentResult);
 
+    // Commit the booking and inventory changes.
     await client.query("COMMIT");
+    transactionStarted = false;
 
     const booking: BookingResponse = {
       id: bookingId,
       userId,
       totalAmount,
       status: "CONFIRMED",
-      items: items.map(item => {
-        const ticket = inventory.rows.find(
-          row => row.tier === item.tier
-        )!;
+      items: items.map((item) => {
+        const ticket = inventory.rows.find((row) => row.tier === item.tier)!;
 
         return {
           tier: item.tier,
           quantity: item.quantity,
-          unitPrice: Number(ticket.price)
+          unitPrice: Number(ticket.price),
         };
       }),
-      createdAt: new Date()
+      createdAt: new Date(),
     };
-
-    // Notifications run after the transaction.
-    try {
-      await sendBookingConfirmation({
-        bookingId,
-        userId,
-        totalAmount
-      });
-    } catch (error) {
-      console.error("Failed to enqueue booking notification:", error);
+    return booking;
+  } catch (error) {
+    if (transactionStarted) {
+      await client.query("ROLLBACK");
     }
 
-    return booking;
-
-  } catch (error) {
-    await client.query("ROLLBACK");
     throw error;
-
   } finally {
     client.release();
   }
